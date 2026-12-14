@@ -13,7 +13,7 @@ on:
       DEVICE_TREE:
         description: 'OrangeFox Device Tree (user/repo)'
         required: true
-        default: 'andriuhin/OrangeFox-A17-X00TD'
+        default: 'andriuhin/OrangeFox-X00TD'
       DEVICE_TREE_BRANCH:
         description: 'OrangeFox Device Tree Branch'
         required: true
