@@ -98,7 +98,6 @@ jobs:
 
     - name: Building OrangeFox
       run: |
-        export FOX_USE_SPECIFIC_MAGISK_ZIP=~/Magisk/Magisk-v31.1.zip
         cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${{ inputs.MANIFEST_BRANCH }}
         sed -i '1i #include <fcntl.h>' vendor/qcom/opensource/vibrator/aidl/Vibrator.cpp || true
         set +e
