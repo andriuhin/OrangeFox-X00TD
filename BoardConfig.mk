@@ -54,10 +54,10 @@ TW_INCLUDE_CRYPTO_FBE := true
 
 # Display & Brightness
 TARGET_RECOVERY_QCOM_RTC_FIX := true
-TW_BRIGHTNESS_PATH := "/sys/class/leds/lcd-backlight/brightness"
+TW_BRIGHTNESS_PATH := "/sys/class/backlight/backlight/brightness"
 TW_NO_LEGACY_PROPS := true
 TW_MAX_BRIGHTNESS := 4095
-TW_DEFAULT_BRIGHTNESS := 1950
+TW_DEFAULT_BRIGHTNESS := 2048
 
 # Kernel
 BOARD_BOOT_HEADER_VERSION := 1
