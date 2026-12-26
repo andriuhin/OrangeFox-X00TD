@@ -1,0 +1,248 @@
+name: OrangeFox - Build
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      DEVICE_PATH:
+        description: 'Specify your Device Path'
+        required: true
+        default: 'device/asus/X00TD'
+      DEVICE_NAME:
+        description: 'Specify your Device Codename'
+        required: true
+        default: 'X00TD'
+      FORCE_BUILD:
+        description: 'Force build even if no new LineageOS build is found'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  check_update:
+    name: 1. Check LineageOS Update
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      los_url: ${{ steps.check.outputs.los_url }}
+      los_filename: ${{ steps.check.outputs.los_filename }}
+      los_version: ${{ steps.check.outputs.los_version }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - name: Query LineageOS API & Check Releases
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEVICE="${{ inputs.DEVICE_NAME || 'X00TD' }}"
+          LOS_HOST="download.lineageos.org"
+          API_URL="https://${LOS_HOST}/api/v2/devices/${DEVICE}/builds"
+          JSON=$(curl -fsSL "$API_URL")
+
+          LOS_URL=$(echo "$JSON" | jq -r '.[0].files[0].url')
+          LOS_FILENAME=$(echo "$JSON" | jq -r '.[0].files[0].filename')
+          LOS_SHA256=$(echo "$JSON" | jq -r '.[0].files[0].sha256')
+          LOS_VERSION=$(echo "$JSON" | jq -r '.[0].version')
+          LOS_DATETIME=$(echo "$JSON" | jq -r '.[0].datetime')
+
+          if [ -z "$LOS_URL" ] || [ "$LOS_URL" = "null" ]; then
+            echo "Не удалось получить информацию о сборке LineageOS"
+            exit 1
+          fi
+
+          BUILD_DATE=$(date -u -d "@$LOS_DATETIME" +%Y%m%d)
+          SHORT_HASH="${LOS_SHA256:0:8}"
+          RELEASE_TAG="los-${BUILD_DATE}-${SHORT_HASH}"
+
+          echo "los_url=$LOS_URL" >> $GITHUB_OUTPUT
+          echo "los_filename=$LOS_FILENAME" >> $GITHUB_OUTPUT
+          echo "los_version=$LOS_VERSION" >> $GITHUB_OUTPUT
+          echo "release_tag=$RELEASE_TAG" >> $GITHUB_OUTPUT
+
+          echo "Найдена сборка LineageOS: $LOS_FILENAME (тег: $RELEASE_TAG)"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.FORCE_BUILD }}" = "true" ]; then
+            echo "Принудительный ручной запуск (FORCE_BUILD=true)"
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Релиз $RELEASE_TAG уже существует. Пропускаем сборку."
+            echo "should_build=false" >> $GITHUB_OUTPUT
+          else
+            echo "Обнаружена новая сборка LineageOS ($RELEASE_TAG). Запускаем обновление ядра и сборку!"
+            echo "should_build=true" >> $GITHUB_OUTPUT
+          fi
+
+  update_kernel:
+    name: 2. Update Kernel & Commit to Tree
+    needs: check_update
+    if: needs.check_update.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    outputs:
+      tree_sha: ${{ steps.commit_kernel.outputs.tree_sha }}
+    env:
+      TARGET_BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Checkout Device Tree
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+
+      - name: Install Tools
+        run: |
+          sudo apt update && sudo apt install aria2 unzip python3 abootimg -y
+
+      - name: Extract Kernel & Commit to Tree
+        id: commit_kernel
+        run: |
+          mkdir -p /tmp/los_extract
+          cd /tmp/los_extract
+
+          echo "Скачиваем ${{ needs.check_update.outputs.los_filename }}..."
+          aria2c -x 16 -s 16 -k 1M "${{ needs.check_update.outputs.los_url }}" -o rom.zip
+          unzip -j rom.zip boot.img -d .
+          rm -f rom.zip
+
+          abootimg -x boot.img
+          test -s zImage
+
+          PREBUILT_DIR="${GITHUB_WORKSPACE}/prebuilt"
+          mkdir -p "$PREBUILT_DIR"
+
+          if [ -f "$PREBUILT_DIR/Image.gz-dtb" ]; then
+            cp -f zImage "$PREBUILT_DIR/Image.gz-dtb"
+            echo "Обновлён файл prebuilt/Image.gz-dtb"
+          elif [ -f "$PREBUILT_DIR/kernel" ]; then
+            cp -f zImage "$PREBUILT_DIR/kernel"
+            echo "Обновлён файл prebuilt/kernel"
+          else
+            cp -f zImage "$PREBUILT_DIR/Image.gz-dtb"
+            echo "Создан новый файл prebuilt/Image.gz-dtb"
+          fi
+
+          rm -rf /tmp/los_extract
+
+          cd "${GITHUB_WORKSPACE}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@github.com"
+
+          git add prebuilt/
+          if ! git diff --cached --quiet; then
+            git commit -m "prebuilt: update kernel from ${{ needs.check_update.outputs.los_filename }}"
+            git push origin "HEAD:${TARGET_BRANCH}"
+            echo "Новое ядро закоммичено в репозиторий!"
+          else
+            echo "Ядро в репозитории уже актуальное, коммит не требуется."
+          fi
+
+          echo "tree_sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+  build:
+    name: 3. Build OFR by ${{ github.actor }}
+    needs: [check_update, update_kernel]
+    if: needs.check_update.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GL_HOST: "gitlab.com"
+      GH_HOST: "github.com"
+      ORG: "OrangeFox"
+      TARGET_REPO: ${{ github.repository }}
+      TARGET_BRANCH: ${{ github.ref_name }}
+      TARGET_MANIFEST: "12.1"
+      TARGET_PATH: ${{ inputs.DEVICE_PATH || 'device/asus/X00TD' }}
+      TARGET_DEVICE: ${{ inputs.DEVICE_NAME || 'X00TD' }}
+      TARGET_IMAGE: "recovery"
+      UPDATED_SHA: ${{ needs.update_kernel.outputs.tree_sha || github.sha }}
+    steps:
+      - name: Checkout Updated Device Tree
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.UPDATED_SHA }}
+
+      - name: Clean-up
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: Swap Space
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 24
+
+      - name: Build Environment
+        run: |
+          sudo apt update && sudo apt install aria2 wget unzip python3 jq rsync -y
+          git clone "https://${GL_HOST}/${ORG}/misc/scripts.git" -b master
+          cd scripts
+          sudo bash setup/android_build_env.sh
+
+      - name: Set-up Manifest
+        run: |
+          mkdir -p ${GITHUB_WORKSPACE}/OrangeFox
+          cd ${GITHUB_WORKSPACE}/OrangeFox
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.${GH_HOST}"
+          git clone "https://${GL_HOST}/${ORG}/sync.git" -b master
+          cd sync
+          ./orangefox_sync.sh --branch ${TARGET_MANIFEST} --path ${GITHUB_WORKSPACE}/OrangeFox/fox_${TARGET_MANIFEST}
+
+      - name: Place Updated Device Tree & Dependencies
+        run: |
+          cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${TARGET_MANIFEST}
+          mkdir -p ./${TARGET_PATH}
+          rsync -a --exclude='.git' --exclude='OrangeFox' --exclude='scripts' "${GITHUB_WORKSPACE}/" "./${TARGET_PATH}/"
+          chmod +x ./${TARGET_PATH}/recovery/root/system/bin/detect-dynamic-partitions.sh || true
+          if [ ! -d "device/qcom/twrp-common" ]; then
+            git clone "https://${GH_HOST}/TeamWin/android_device_qcom_twrp-common.git" -b android-${TARGET_MANIFEST} device/qcom/twrp-common
+          fi
+
+      - name: Download Latest Magisk
+        run: |
+          mkdir -p ~/Magisk
+          GH_API="api.${GH_HOST}"
+          MAGISK_VER=$(curl -fsSL "https://${GH_API}/repos/topjohnwu/Magisk/releases/latest" | jq -r '.tag_name')
+          if [ -z "$MAGISK_VER" ] || [ "$MAGISK_VER" = "null" ]; then
+            echo "Не удалось определить последнюю версию Magisk"
+            exit 1
+          fi
+          echo "Скачиваем последнюю версию Magisk: ${MAGISK_VER}"
+          MAGISK_URL="https://${GH_HOST}/topjohnwu/Magisk/releases/download/${MAGISK_VER}/Magisk-${MAGISK_VER}.apk"
+          wget -O ~/Magisk/Magisk-${MAGISK_VER}.zip "${MAGISK_URL}"
+          test -s ~/Magisk/Magisk-${MAGISK_VER}.zip
+
+      - name: Building OrangeFox
+        run: |
+          cd ${GITHUB_WORKSPACE}/OrangeFox/fox_${TARGET_MANIFEST}
+          sed -i '1i #include <fcntl.h>' vendor/qcom/opensource/vibrator/aidl/Vibrator.cpp || true
+          set +e
+          source build/envsetup.sh
+          export ALLOW_MISSING_DEPENDENCIES=true
+          lunch twrp_${TARGET_DEVICE}-eng
+          set -e
+          mka adbd ${TARGET_IMAGE}image
+
+      - name: Set Release Properties
+        run: |
+          echo "BUILD_DATE=$(TZ=Europe/Chisinau date +%Y%m%d)" >> $GITHUB_ENV
+          echo "DEVICE_TREE_URL=https://${GH_HOST}/${TARGET_REPO}" >> $GITHUB_ENV
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            OrangeFox/fox_${{ env.TARGET_MANIFEST }}/out/target/product/${{ env.TARGET_DEVICE }}/OrangeFox*.img
+            OrangeFox/fox_${{ env.TARGET_MANIFEST }}/out/target/product/${{ env.TARGET_DEVICE }}/OrangeFox*.zip
+          name: OrangeFox Recovery for ${{ env.TARGET_DEVICE }} // ${{ env.BUILD_DATE }} (${{ needs.check_update.outputs.release_tag }})
+          tag_name: ${{ needs.check_update.outputs.release_tag }}
+          body: |
+            ## OrangeFox Recovery Build - Unofficial
+            - **Build:** `fox_${{ env.TARGET_MANIFEST }}`
+            - **Kernel source:** `${{ needs.check_update.outputs.los_filename }}` (LineageOS ${{ needs.check_update.outputs.los_version }})
+            - **Device:** [Device Tree/Branch](${{ env.DEVICE_TREE_URL }}/tree/${{ env.TARGET_BRANCH }})
+            - **Commit:** Updated [commit](${{ env.DEVICE_TREE_URL }}/commit/${{ env.UPDATED_SHA }}) with fresh kernel.
